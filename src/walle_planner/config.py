@@ -1,5 +1,7 @@
 from dataclasses import dataclass, fields
 import math
+import yaml
+from pathlib import Path
 
 class ConfigError(ValueError) :
     """ Raised when the configuration file is missing, malformed, or inconsistent. """
@@ -25,7 +27,7 @@ class RobotConfig :
     @property
     def turn_radius_m(self) -> float :
         """ The turn radius of the robot """
-        return (math.sqrt(((self.length_m / 2)**2) + ((self.width_m / 2)**2)))
+        return (math.hypot(self.length_m / 2, self.width_m / 2))
 
 @dataclass(frozen=True)
 class ArmConfig :
@@ -41,7 +43,7 @@ class ArmConfig :
 
     @property
     def nominal_reach_from_center_m(self) -> float :
-        return (self.axis_ahead_of_center + self.reach_nominal_m)
+        return (self.axis_ahead_of_center_m + self.reach_nominal_m)
 
     @property
     def max_reach_from_center_m(self) -> float :
@@ -60,7 +62,7 @@ class ItemsConfig :
 
 @dataclass(frozen=True)
 class OrderingConfig :
-    extact_max_items: int
+    exact_max_items: int
     sa_iterations_per_item: int
     sa_restarts: int
     sa_seed: int
@@ -87,7 +89,7 @@ class Config :
 
 def _number(section: dict, key: str, where: str, *, allow_zero: bool = False) -> float :
     """
-    Read section[key] as a finite float > 0 (or >= 0 i allow_zero).
+    Read section[key] as a finite float > 0 (or >= 0 if allow_zero).
     'where' is e.g. 'robot'
     """
     value = section[key]
@@ -116,7 +118,7 @@ def _boolean(section: dict, key: str, where: str) -> bool :
 
 def _section(data: dict, name: str, cls: type) -> dict :
     if name not in data :
-        raise ConfigError(f"missing section {name}.")
+        raise ConfigError(f"missing section '{name}'.")
     s = data[name]
     if not isinstance(s, dict) :
         raise ConfigError(f"section '{name}' must be a mapping, got {s!r}")
@@ -129,4 +131,144 @@ def _section(data: dict, name: str, cls: type) -> dict :
     if unknown :
         raise ConfigError("unknown key(s): " + ", ".join(f"{name}.{k}" for k in unknown))
     return s
+
+def _build_grid(data: dict) -> GridConfig :
+    s = _section(data, "grid", GridConfig)
+    return GridConfig(
+        width_m = _number(s, "width_m", "grid"),
+        height_m = _number(s, "height_m", "grid"),
+        cell_m = _number(s, "cell_m", "grid"),
+        boundary_is_obstacle = _boolean(s, "boundary_is_obstacle", "grid")
+    )
+
+def _build_robot(data: dict) -> RobotConfig :
+    s = _section(data, "robot", RobotConfig)
+    return RobotConfig(
+        length_m = _number(s, "length_m", "robot"),
+        width_m = _number(s, "width_m", "robot"),
+        mass_kg = _number(s, "mass_kg", "robot")
+    )
+
+def _build_arm(data: dict) -> ArmConfig :
+    s = _section(data, "arm", ArmConfig)
+    return ArmConfig(
+        axis_ahead_of_center_m = _number(s, "axis_ahead_of_center_m", "arm"),
+        reach_min_m = _number(s, "reach_min_m", "arm"),
+        reach_nominal_m = _number(s, "reach_nominal_m", "arm"),
+        reach_max_m = _number(s, "reach_max_m", "arm"),
+        sweep_radius_m = _number(s, "sweep_radius_m", "arm")
+    )
+
+def _build_safety(data: dict) -> SafetyConfig :
+    s = _section(data, "safety", SafetyConfig)
+    return SafetyConfig(
+        obstacle_margin_m = _number(s, "obstacle_margin_m", "safety"),
+        localization_error_m = _number(s, "localization_error_m", "safety", allow_zero=True),
+        approach_clearance_m = _number(s, "approach_clearance_m", "safety"),
+        approach_tolerance_m = _number(s, "approach_tolerance_m", "safety")
+    )
+
+def _build_items(data: dict) -> ItemsConfig :
+    s = _section(data, "items", ItemsConfig)
+    return ItemsConfig(
+        payload_limit_kg = _number(s, "payload_limit_kg", "items")
+    )
+
+def _build_ordering(data: dict) -> OrderingConfig :
+    s = _section(data, "ordering", OrderingConfig)
+    return OrderingConfig(
+        exact_max_items = _integer(s, "exact_max_items", "ordering"),
+        sa_iterations_per_item = _integer(s, "sa_iterations_per_item", "ordering"),
+        sa_restarts = _integer(s, "sa_restarts", "ordering"),
+        sa_seed = _integer(s, "sa_seed", "ordering", minimum=0),
+        sa_final_temp_ratio = _number(s, "sa_final_temp_ratio", "ordering")
+    )
+
+_SECTIONS = ("grid", "robot", "arm", "safety", "items", "ordering")
+_MAX_EXACT_ITEMS = 20  # Held-Karp at n=20: ~170 MB and ~3 s on the TX2
+
+
+def config_from_dict(data: dict) -> Config:
+    """Validate a parsed config dict and return a frozen Config. Raises ConfigError."""
+    if not isinstance(data, dict):
+        raise ConfigError(
+            f"config must be a mapping of sections, got {type(data).__name__}"
+        )
+    missing = sorted(set(_SECTIONS) - set(data))
+    if missing:
+        raise ConfigError("missing section(s): " + ", ".join(missing))
+    unknown = sorted(set(data) - set(_SECTIONS))
+    if unknown:
+        raise ConfigError("unknown section(s): " + ", ".join(unknown))
+    cfg = Config(
+        grid=_build_grid(data),
+        robot=_build_robot(data),
+        arm=_build_arm(data),
+        safety=_build_safety(data),
+        items=_build_items(data),
+        ordering=_build_ordering(data),
+    )
+    _check_consistency(cfg)
+    return cfg
+
+def _check_consistency(cfg: Config) -> None:
+    """Check rules that involve more than one value. Raises ConfigError on the first broken rule."""
+    arm, safety, grid = cfg.arm, cfg.safety, cfg.grid
+
+    if not (arm.reach_min_m < arm.reach_nominal_m < arm.reach_max_m <= arm.sweep_radius_m):
+        raise ConfigError(
+            "arm values must satisfy reach_min_m < reach_nominal_m < reach_max_m <= sweep_radius_m, "
+            f"got {arm.reach_min_m} / {arm.reach_nominal_m} / {arm.reach_max_m} / {arm.sweep_radius_m}"
+        )
+
+    band_start = arm.nominal_reach_from_center_m - safety.approach_tolerance_m
+    if band_start < arm.min_reach_from_center_m:
+        raise ConfigError(
+            f"safety.approach_tolerance_m ({safety.approach_tolerance_m}) starts the stop band at "
+            f"{band_start:.3f} m from the robot centre, closer than the arm's minimum reach "
+            f"{arm.min_reach_from_center_m:.3f} m"
+        )
+
+    band_end = arm.nominal_reach_from_center_m + safety.approach_tolerance_m
+    if band_end > arm.max_reach_from_center_m:
+        raise ConfigError(
+            f"safety.approach_tolerance_m ({safety.approach_tolerance_m}) ends the stop band at "
+            f"{band_end:.3f} m from the robot centre, beyond the arm's maximum reach "
+            f"{arm.max_reach_from_center_m:.3f} m"
+        )
+
+    if not grid.cell_m < cfg.robot.width_m:
+        raise ConfigError(
+            f"grid.cell_m ({grid.cell_m}) must be smaller than robot.width_m ({cfg.robot.width_m})"
+        )
+
+    if grid.cell_m > min(grid.width_m, grid.height_m):
+        raise ConfigError(
+            f"grid.cell_m ({grid.cell_m}) must not exceed the map size "
+            f"({grid.width_m} x {grid.height_m} m)"
+        )
+
+    if cfg.ordering.exact_max_items > _MAX_EXACT_ITEMS:
+        raise ConfigError(
+            f"ordering.exact_max_items ({cfg.ordering.exact_max_items}) must be <= {_MAX_EXACT_ITEMS}: "
+            "Held-Karp memory and time grow ~2x per item and exceed the TX2 budget beyond that"
+        )
+
+    if not cfg.ordering.sa_final_temp_ratio < 1:
+        raise ConfigError(
+            f"ordering.sa_final_temp_ratio ({cfg.ordering.sa_final_temp_ratio}) must be < 1, "
+            "otherwise simulated annealing never cools down"
+        )
+
+def load_config(path: str | Path) -> Config :
+    """ Read a YAML config file and return a validated Config. Raises ConfigError """
+    path = Path(path)
+    try:
+        with path.open(encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+    except OSError as err:
+        raise ConfigError(f"cannot read config file {path}: {err}") from err
+    except yaml.YAMLError as err:
+        raise ConfigError(f"invalid YAML in {path}: {err}") from err
+    return config_from_dict(data)
 
