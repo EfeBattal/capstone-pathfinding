@@ -1,0 +1,44 @@
+# Mess-E Path Finding PLanner COnfiguration.
+# Units: SI (m , kg, s, rad).
+
+# Replace PLACEHOLDER with actual values.
+
+# The grid is defined by its width, length, the cell size, and if boundary is an obstacle
+grid:
+  width_m: 50.0
+  length_m: 50.0
+  cell_m: 0.25
+  boundary_is_obstacle: true
+
+# The robot is defined by its lenght, width, and mass
+robot:
+  length_m: 0.98
+  width_m: 0.70
+  mass_kg: 50.0
+
+# This might change
+arm:
+  axis_ahead_of_center_m: 0.39
+  reach_min_m: 0.15
+  reach_nominal_m: 0.33
+  reach_max_m: 0.50
+  sweep_readius_m: 0.56
+
+# Some safety stuff to make sure we aren't hitting anything
+safety:
+  obstacle_margin_m: 0.15
+  localization_error_m: 0.0   # PLACEHOLDER
+  approach_clearance_m: 0.05
+  approach_tolerance_m: 0.15
+
+# Max kg limit to grab payload
+items:
+  payload_limit_kg: 0.5
+
+# Parameters for path finding
+ordering:
+  extract_max_items: 17             # Do Held-Karp up to 17 items
+  sa_iterations_per_item: 4000      # Number of iterations in SA    PLACEHOLDER
+  sa_restarts: 4                    # Number of restars             PLACEHOLDER
+  sa_seed: 0                        # Fixed seed for testing results
+  sa_final_temp_ratio: 0.001        # final temperature / initial temperature
