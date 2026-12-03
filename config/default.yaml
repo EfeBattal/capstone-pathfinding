@@ -6,7 +6,7 @@
 # The grid is defined by its width, length, the cell size, and if boundary is an obstacle
 grid:
   width_m: 50.0
-  length_m: 50.0
+  height_m: 50.0
   cell_m: 0.25
   boundary_is_obstacle: true
 
@@ -22,7 +22,7 @@ arm:
   reach_min_m: 0.15
   reach_nominal_m: 0.33
   reach_max_m: 0.50
-  sweep_readius_m: 0.56
+  sweep_radius_m: 0.56
 
 # Some safety stuff to make sure we aren't hitting anything
 safety:
@@ -37,7 +37,7 @@ items:
 
 # Parameters for path finding
 ordering:
-  extract_max_items: 17             # Do Held-Karp up to 17 items
+  exact_max_items: 17             # Do Held-Karp up to 17 items
   sa_iterations_per_item: 4000      # Number of iterations in SA    PLACEHOLDER
   sa_restarts: 4                    # Number of restars             PLACEHOLDER
   sa_seed: 0                        # Fixed seed for testing results
