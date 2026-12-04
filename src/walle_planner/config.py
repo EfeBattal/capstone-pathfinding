@@ -55,6 +55,7 @@ class SafetyConfig :
     localization_error_m: float
     approach_clearance_m: float
     approach_tolerance_m: float
+    max_unmapped_obstacle_m: float
 
 @dataclass(frozen=True)
 class ItemsConfig :
@@ -165,7 +166,8 @@ def _build_safety(data: dict) -> SafetyConfig :
         obstacle_margin_m = _number(s, "obstacle_margin_m", "safety"),
         localization_error_m = _number(s, "localization_error_m", "safety", allow_zero=True),
         approach_clearance_m = _number(s, "approach_clearance_m", "safety"),
-        approach_tolerance_m = _number(s, "approach_tolerance_m", "safety")
+        approach_tolerance_m = _number(s, "approach_tolerance_m", "safety"),
+        max_unmapped_obstacle_m = _number(s, "max_unmapped_obstacle_m", "safety")
     )
 
 def _build_items(data: dict) -> ItemsConfig :

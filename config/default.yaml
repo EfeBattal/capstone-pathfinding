@@ -30,6 +30,7 @@ safety:
   localization_error_m: 0.0   # PLACEHOLDER
   approach_clearance_m: 0.05
   approach_tolerance_m: 0.15
+  max_unmapped_obstacle_m: 1.0  # ASSUMPTION: anything not on the map fits in a circle this wide
 
 # Max kg limit to grab payload
 items:

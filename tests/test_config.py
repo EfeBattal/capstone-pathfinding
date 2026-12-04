@@ -35,6 +35,7 @@ POSITIVE_NUMBER_FIELDS = [
     ("safety", "obstacle_margin_m"),
     ("safety", "approach_clearance_m"),
     ("safety", "approach_tolerance_m"),
+    ("safety", "max_unmapped_obstacle_m"),
     ("items", "payload_limit_kg"),
     ("ordering", "sa_final_temp_ratio"),
 ]
@@ -74,6 +75,7 @@ def test_default_config_loads():
     assert cfg.items.payload_limit_kg == 0.5
     assert cfg.ordering.exact_max_items == 17
     assert cfg.ordering.sa_seed == 0
+    assert cfg.safety.max_unmapped_obstacle_m == 1.0
 
 
 def test_load_config_accepts_string_path():
