@@ -1,0 +1,30 @@
+# Mess-E litter map. Frame: local East-North, metres, origin at the map's lower left corner
+frame: local_en
+
+home:
+  x_m: 2.0
+  y_m: 2.0
+
+obstacles:
+  - id: tree-1
+    type: circle
+    x_m: 10
+    y_m: 10
+    radius_m: 0.8
+  - id: bench-1
+    type: polygon
+    points_m: [[20.0, 20.0], [22.0, 20.0], [22.0, 21.0], [20.0, 21.0]]
+
+items:
+  - id: can-1
+    x_m: 5.0
+    y_m: 8.0
+    weight_kg: 0.015
+    radius_m: 0.04
+  - id: bottle-1
+    x_m: 30.0
+    y_m: 25.0
+    weight_kg: 0.025
+    radius_m: 0.04
+
+    
