@@ -157,12 +157,20 @@ def smooth(grid: Grid, points: list[Point]) -> list[Point] :
 
 
 def segment_is_clear(grid: Grid, a: Point, b: Point) -> bool :
-    """ True if the robot centre can move straight from a to b: clear of obstacles (with inflation) and of every item disk. """
+    """
+    True if the robot centre can move straight from a to b: clear of obstacles (with inflation) and of every item disk.
+    Samples in cells far from everything are accepted by a mask lookup (grid.surely_free_at); only the rest get the
+    exact geometry check. Same answer as checking every sample exactly, about 10x faster on open floor.
+    """
     length = math.hypot(b[0] - a[0], b[1] - a[1])
     samples = max(2, math.ceil(length / (_SEGMENT_SAMPLE_FRACTION * grid.cell_m)) + 1)
     t = np.linspace(0.0, 1.0, samples)
     xs = a[0] + (b[0] - a[0]) * t
     ys = a[1] + (b[1] - a[1]) * t
+    unsure = ~grid.surely_free_at(xs, ys)
+    if not unsure.any() :
+        return True
+    xs, ys = xs[unsure], ys[unsure]
     if np.any(grid.clearance_at(xs, ys) < grid.inflation_radius_m) :
         return False
     return not np.any(grid.in_item_disk(xs, ys))

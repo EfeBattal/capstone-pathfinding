@@ -341,6 +341,31 @@ def test_remove_unknown_item_disk_rejected():
         small_grid().remove_item_disk("ghost")
 
 
+def test_windowed_item_disks_match_a_full_grid_recompute():
+    # Add 30 random, overlapping disks (some hanging off the map), remove half of them in random order,
+    # and compare every step with "free = obstacle-free and outside every remaining disk", computed from scratch.
+    import random
+    rng = random.Random(1)
+    grid = Grid(20.0, 15.0, 0.25, True, 0.75, (CircleObstacle(id="t", x_m=8.0, y_m=7.0, radius_m=1.0),))
+    disks = {}
+    def expected():
+        mask = grid.clearance_m >= grid.inflation_radius_m
+        xs, ys = np.meshgrid((np.arange(grid.nx) + 0.5) * 0.25, (np.arange(grid.ny) + 0.5) * 0.25)
+        for x, y, r in disks.values():
+            mask = mask & ~(np.hypot(xs - x, ys - y) < r)
+        return mask
+    for k in range(30):
+        disks[f"i{k}"] = (rng.uniform(-1, 21), rng.uniform(-1, 16), rng.uniform(0.3, 1.5))
+        grid.add_item_disk(f"i{k}", *disks[f"i{k}"])
+        np.testing.assert_array_equal(grid.free, expected())
+    for k in rng.sample(range(30), 15):
+        before = grid.free.copy()
+        freed = grid.remove_item_disk(f"i{k}")
+        del disks[f"i{k}"]
+        np.testing.assert_array_equal(grid.free, expected())
+        assert freed == int((grid.free & ~before).sum())
+
+
 @pytest.mark.parametrize("x, y, r", [(float("nan"), 1.0, 0.5), (1.0, 1.0, 0.0), (True, 1.0, 0.5)])
 def test_item_disk_bad_values_rejected(x, y, r):
     grid = small_grid()

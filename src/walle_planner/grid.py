@@ -53,7 +53,9 @@ class Grid :
 
         self.clearance_m = self.clearance_at(self._x_centres, self._y_centres)
         self.free = self.clearance_m >= self.inflation_radius_m
-        self._item_blocked = np.zeros(self.shape, dtype=bool)
+        self._half_diagonal = self.cell_m * math.sqrt(2.0) / 2.0
+        self._item_count = np.zeros(self.shape, dtype=np.int32)   # how many item disks cover each cell centre
+        self._item_near = np.zeros(self.shape, dtype=np.int32)    # ... with their radius grown by half a cell diagonal
 
     @property
     def shape(self) -> tuple[int, int] :
@@ -140,29 +142,34 @@ class Grid :
         _check_disk(x_m, y_m, radius_m, "item disk")
         if item_id in self.item_disks :
             raise ValueError(f"item {item_id!r} already has a disk in the grid")
-        disk = self._disk_mask(x_m, y_m, radius_m)
-        newly_blocked = self.free & disk
+        x_m, y_m, radius_m = float(x_m), float(y_m), float(radius_m)
+        rows, cols, disk = self._disk_window(x_m, y_m, radius_m)
+        newly_blocked = int((self.free[rows, cols] & disk).sum())
 
-        self.item_disks[item_id] = (float(x_m), float(y_m), float(radius_m))
-        self._item_blocked = self._item_blocked | disk
-        self.free = self.free & ~disk
+        self.item_disks[item_id] = (x_m, y_m, radius_m)
+        self._item_count[rows, cols] += disk
+        self._refresh_free(rows, cols)
+        rows, cols, near = self._disk_window(x_m, y_m, radius_m + self._half_diagonal)
+        self._item_near[rows, cols] += near
         self.version += 1
-        return int(newly_blocked.sum())
+        return newly_blocked
 
     def remove_item_disk(self, item_id: str) -> int :
         """ The item was collected: drop its disk. Returns how many cells became free again. Raises KeyError if unknown. """
         if item_id not in self.item_disks :
             raise KeyError(f"no item disk {item_id!r} in the grid")
-        del self.item_disks[item_id]
-        before = self.free
+        x_m, y_m, radius_m = self.item_disks.pop(item_id)
 
-        # Rebuild the item layer from the disks that are left: another item's disk may overlap this one.
-        self._item_blocked = np.zeros(self.shape, dtype=bool)
-        for x_m, y_m, radius_m in self.item_disks.values() :
-            self._item_blocked = self._item_blocked | self._disk_mask(x_m, y_m, radius_m)
-        self.free = (self.clearance_m >= self.inflation_radius_m) & ~self._item_blocked
+        # Subtract this disk only. A cell another item still covers keeps a count above 0 and stays blocked.
+        rows, cols, disk = self._disk_window(x_m, y_m, radius_m)
+        before = self.free[rows, cols].copy()
+        self._item_count[rows, cols] -= disk
+        self._refresh_free(rows, cols)
+        freed = int((self.free[rows, cols] & ~before).sum())
+        rows, cols, near = self._disk_window(x_m, y_m, radius_m + self._half_diagonal)
+        self._item_near[rows, cols] -= near
         self.version += 1
-        return int((self.free & ~before).sum())
+        return freed
 
     def in_item_disk(self, x_m, y_m, ignore: str | None = None) :
         """
@@ -179,9 +186,48 @@ class Grid :
             return bool(inside)
         return inside
 
-    def _disk_mask(self, x_m: float, y_m: float, radius_m: float) -> np.ndarray :
-        """ Cells whose centre is closer than radius_m to (x, y). """
-        return (np.hypot(self._x_centres - x_m, self._y_centres - y_m) < radius_m)
+    def surely_free_at(self, x_m, y_m) -> np.ndarray :
+        """
+        True where a point is GUARANTEED to be a valid robot centre without any geometry: its cell's centre is at least
+        half a cell diagonal further from every obstacle and item disk than needed. Any point in the cell is at most that
+        far from the centre, and distance changes by at most the distance moved, so the point is safe too.
+        False means "check exactly", not "blocked". Outside the grid is always False. Used to make waypoints.py fast.
+        """
+        xs = np.asarray(x_m, dtype=float)
+        ys = np.asarray(y_m, dtype=float)
+        ix = np.floor(xs / self.cell_m).astype(np.int64)
+        iy = np.floor(ys / self.cell_m).astype(np.int64)
+        inside = (ix >= 0) & (ix < self.nx) & (iy >= 0) & (iy < self.ny)
+        result = np.zeros(np.broadcast(xs, ys).shape, dtype=bool)
+        mask = self._surely_free_mask()
+        result[inside] = mask[iy[inside], ix[inside]]
+        return result
+
+    def _surely_free_mask(self) -> np.ndarray :
+        """ Cells whose centre clears everything by an extra half cell diagonal. Cached until the grid changes. """
+        if getattr(self, "_surely_free_version", None) != self.version :
+            self._surely_free = (self.clearance_m >= self.inflation_radius_m + self._half_diagonal) & (self._item_near == 0)
+            self._surely_free_version = self.version
+        return self._surely_free
+
+    def _refresh_free(self, rows: slice, cols: slice) -> None :
+        """ Recompute free in one window from the obstacle clearance and the item counts. """
+        self.free[rows, cols] = (self.clearance_m[rows, cols] >= self.inflation_radius_m) & (self._item_count[rows, cols] == 0)
+
+    def _disk_window(self, x_m: float, y_m: float, radius_m: float) -> tuple[slice, slice, np.ndarray] :
+        """
+        (rows, cols, mask): the square of cells that can hold a centre closer than radius_m to (x, y), clipped to the grid,
+        and which of them do. Every cell outside the square is at least radius_m away, so nothing is missed.
+        """
+        ix_lo = max(math.floor((x_m - radius_m) / self.cell_m), 0)
+        ix_hi = min(math.floor((x_m + radius_m) / self.cell_m), self.nx - 1)
+        iy_lo = max(math.floor((y_m - radius_m) / self.cell_m), 0)
+        iy_hi = min(math.floor((y_m + radius_m) / self.cell_m), self.ny - 1)
+        if ix_lo > ix_hi or iy_lo > iy_hi :
+            return (slice(0, 0), slice(0, 0), np.zeros((0, 0), dtype=bool))
+        rows, cols = slice(iy_lo, iy_hi + 1), slice(ix_lo, ix_hi + 1)
+        mask = np.hypot(self._x_centres[rows, cols] - x_m, self._y_centres[rows, cols] - y_m) < radius_m
+        return (rows, cols, mask)
 
 
 def build_grid(cfg: Config, world: World) -> Grid :

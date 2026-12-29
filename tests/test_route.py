@@ -94,6 +94,54 @@ def test_short_paths_are_unchanged(points):
     assert smooth(Grid(5.0, 5.0, 0.5, False, 0.1), points) == points
 
 
+def exact_segment_is_clear(grid, a, b):
+    """The slow way: every sample checked with exact geometry. Reference for the fast path."""
+    length = math.dist(a, b)
+    t = np.linspace(0.0, 1.0, max(2, math.ceil(length / (0.25 * grid.cell_m)) + 1))
+    xs, ys = a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t
+    return bool(np.all(grid.clearance_at(xs, ys) >= grid.inflation_radius_m) and not np.any(grid.in_item_disk(xs, ys)))
+
+
+def test_fast_segment_check_matches_exact_check_on_random_segments():
+    import random
+    cfg = load_config(DEFAULT_CONFIG)
+    w = world_from_dict(random_map(seed=3, items=17, obstacles=15))
+    grid = build_grid(cfg, w)
+    rng = random.Random(0)
+    clear = 0
+    for _ in range(600):
+        a = (rng.uniform(-1, 51), rng.uniform(-1, 51))
+        b = (a[0] + rng.uniform(-8, 8), a[1] + rng.uniform(-8, 8))
+        fast = segment_is_clear(grid, a, b)
+        assert fast == exact_segment_is_clear(grid, a, b), (a, b)
+        clear += fast
+    assert 50 < clear < 550  # both outcomes were exercised
+
+
+def test_surely_free_cells_are_really_free_everywhere_inside():
+    cfg = load_config(DEFAULT_CONFIG)
+    grid = build_grid(cfg, world_from_dict(random_map(seed=4, items=10, obstacles=12)))
+    ys, xs = np.nonzero(grid._surely_free_mask())
+    # The four corners of every surely-free cell must pass the exact check.
+    for dx in (0.0, 0.999):
+        for dy in (0.0, 0.999):
+            px, py = (xs + dx) * grid.cell_m, (ys + dy) * grid.cell_m
+            assert np.all(grid.clearance_at(px, py) >= grid.inflation_radius_m)
+            assert not np.any(grid.in_item_disk(px, py))
+
+
+def test_surely_free_mask_follows_grid_changes():
+    grid = Grid(10.0, 10.0, 0.5, False, 0.3)
+    assert grid.surely_free_at(5.1, 5.1)
+    grid.add_item_disk("can", 5.0, 5.0, 0.5)
+    assert not grid.surely_free_at(5.1, 5.1)
+    grid.remove_item_disk("can")
+    assert grid.surely_free_at(5.1, 5.1)
+    grid.add_blocked_disk(5.0, 5.0, 0.2, "post")
+    assert not grid.surely_free_at(5.1, 5.1)
+    assert not grid.surely_free_at(-0.1, 5.0)  # outside the grid: always "check exactly"
+
+
 def test_segment_blocked_by_item_disk():
     grid = Grid(10.0, 10.0, 0.5, False, 0.1)
     assert segment_is_clear(grid, (1.0, 5.0), (9.0, 5.0))
