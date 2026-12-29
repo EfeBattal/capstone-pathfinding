@@ -45,3 +45,5 @@ ordering:
   sa_restarts: 4                    # Number of restars             PLACEHOLDER
   sa_seed: 0                        # Fixed seed for testing results
   sa_final_temp_ratio: 0.001        # final temperature / initial temperature
+  load_aware: true                  # true: each leg costs distance x (robot mass + load carried) / robot mass
+                                    # false: plain shortest tour (the load changes costs by < 1% at 0.5 kg per item)

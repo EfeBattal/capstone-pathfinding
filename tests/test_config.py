@@ -194,6 +194,23 @@ def test_sa_seed_rejects_bad_values(raw, bad_seed):
 
 
 @pytest.mark.parametrize("good_value", [True, False])
+def test_load_aware_flag_accepts_booleans(raw, good_value):
+    raw["ordering"]["load_aware"] = good_value
+
+    cfg = config_from_dict(raw)
+
+    assert cfg.ordering.load_aware is good_value
+
+
+@pytest.mark.parametrize("bad_value", [1, 0, "true", "yes", None])
+def test_load_aware_flag_rejects_non_booleans(raw, bad_value):
+    raw["ordering"]["load_aware"] = bad_value
+
+    with pytest.raises(ConfigError, match=key_pattern("ordering", "load_aware")):
+        config_from_dict(raw)
+
+
+@pytest.mark.parametrize("good_value", [True, False])
 def test_boundary_flag_accepts_booleans(raw, good_value):
     raw["grid"]["boundary_is_obstacle"] = good_value
 

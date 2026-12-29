@@ -69,6 +69,7 @@ class OrderingConfig :
     sa_restarts: int
     sa_seed: int
     sa_final_temp_ratio: float
+    load_aware: bool
 
 @dataclass(frozen=True)
 class Config :
@@ -185,7 +186,8 @@ def _build_ordering(data: dict) -> OrderingConfig :
         sa_iterations_per_item = _integer(s, "sa_iterations_per_item", "ordering"),
         sa_restarts = _integer(s, "sa_restarts", "ordering"),
         sa_seed = _integer(s, "sa_seed", "ordering", minimum=0),
-        sa_final_temp_ratio = _number(s, "sa_final_temp_ratio", "ordering")
+        sa_final_temp_ratio = _number(s, "sa_final_temp_ratio", "ordering"),
+        load_aware = _boolean(s, "load_aware", "ordering")
     )
 
 _SECTIONS = ("grid", "robot", "arm", "safety", "items", "ordering")
