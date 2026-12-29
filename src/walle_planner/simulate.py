@@ -25,6 +25,15 @@ DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / "config" / "default.yaml"
 # ASSUMED error sizes until the floor calibration and the optical flow + IMU tests give real ones.
 NOISE = {
     "none": SimParams(),
+    "good": SimParams(                # what decent sensors might do: still ASSUMED, replace with measured values
+        speed_scale_error = 0.05,
+        turn_scale_error = -0.08,
+        heading_drift_dps = 1.0,
+        flow_scale_error = 0.005,     # flow calibrated to 0.5 %
+        flow_noise = 0.005,
+        imu_drift_dps = 0.02,
+        drop_reply_probability = 0.01,
+    ),
     "realistic": SimParams(
         speed_scale_error = 0.05,     # calibration 5 % off
         turn_scale_error = -0.08,     # turns 8 % short
@@ -71,11 +80,12 @@ def simulate(cfg, world: World, *, params: SimParams = SimParams(), hidden: tupl
                  tuple(world.obstacles) + tuple(hidden))
     home_cell = plan.table.cells[0][0]
     hx, hy = truth.cell_to_world(*truth.cell_from_id(home_cell))
-    rover = SimRover(truth, (hx, hy, start_heading_rad), params)
+    rover = SimRover(truth, (hx, hy, start_heading_rad), params, items = world.items)
     items = {item.id: item for item in world.items}
     stops = []
 
     def on_pick(item_id, _estimated) :
+        rover.collect(item_id)
         x, y, h = rover.true_pose
         item = items[item_id]
         distance = math.hypot(item.x_m - x, item.y_m - y)
@@ -134,6 +144,7 @@ def summary(report: SimReport) -> str :
         f"home {'yes' if r.returned_home else 'NO'}   mission time {rover.time_s / 60:.1f} min   driven {rover.true_distance_m:.1f} m",
         f"commands {r.commands}   resends {r.resends} (replies lost on the wire: {rover.replies_dropped})   "
         f"detours {r.detours}   false stops {r.false_stops}",
+        f"collisions with obstacles/walls {rover.collisions}   ran over uncollected litter {rover.item_contacts}",
     ]
     if report.stops :
         ok = sum(s.in_arm_window for s in report.stops)

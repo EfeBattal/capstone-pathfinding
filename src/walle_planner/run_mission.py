@@ -30,6 +30,7 @@ DEFAULT_CALIBRATION = REPO_ROOT / "config" / "drive_calibration.yaml"
 
 CHECKLIST = """Safety checklist
   [ ] area clear, spotter in place
+  [ ] firmware built with BENCH_TEST_NO_RC = 0 (otherwise the RC kill switch does nothing, I-32)
   [ ] RC transmitter ON and in autonomous mode (RC loss = FAILSAFE stop)
   [ ] E-stop within reach
   [ ] robot on the home mark, facing the start heading

@@ -138,6 +138,48 @@ def test_front_sensor_stops_the_rover_near_a_wall():
     assert 12.0 - 0.49 - 0.31 <= x <= 12.0 - 0.49  # front face stopped within 0.3 m of the wall
 
 
+def test_fast_solid_check_matches_exact_geometry():
+    import numpy as np
+    import random
+    from walle_planner.world import PolygonObstacle
+    truth = Grid(12.0, 12.0, 0.25, True, 0.0, (CircleObstacle("c", 4.0, 4.0, 0.7),
+                                               PolygonObstacle("p", ((7, 7), (9, 7), (9, 8.5), (7, 8.5)))))
+    rover = SimRover(truth, (6.0, 6.0, 0.0), SimParams())
+    rng = random.Random(0)
+    xs = np.array([rng.uniform(-0.5, 12.5) for _ in range(5000)])
+    ys = np.array([rng.uniform(-0.5, 12.5) for _ in range(5000)])
+    np.testing.assert_array_equal(rover._solid(xs, ys), truth.clearance_at(xs, ys) <= 0)
+
+
+def test_footprint_collision_and_litter_contact_are_counted():
+    from walle_planner.world import Item
+    truth = Grid(12.0, 12.0, 0.25, True, 0.0, (CircleObstacle("post", 8.0, 6.0, 0.3),))
+    can = Item(id="can", x_m=7.0, y_m=6.0, weight_kg=0.1, radius_m=0.04)
+    rover = SimRover(truth, (5.0, 6.0, 0.0), SimParams(stop_range_m=0.01), items=(can,))  # sensors effectively off
+    bench = Bench()
+    bench.rover = rover
+    bench.wake()
+    bench.send(1, Cmd.FORWARD, 30, 8000)  # 0.333 m/s east: runs over the can, then into the post
+    bench.run(8.5)
+    assert rover.item_contacts == 1
+    assert rover.collisions == 1
+    assert [entry[2] for entry in rover.collision_log] == ["can", "obstacle"]
+
+
+def test_collected_items_are_not_counted():
+    from walle_planner.world import Item
+    truth = Grid(12.0, 12.0, 0.25, True, 0.0)
+    can = Item(id="can", x_m=7.0, y_m=6.0, weight_kg=0.1, radius_m=0.04)
+    rover = SimRover(truth, (5.0, 6.0, 0.0), SimParams(), items=(can,))
+    rover.collect("can")
+    bench = Bench()
+    bench.rover = rover
+    bench.wake()
+    bench.send(1, Cmd.FORWARD, 30, 6000)
+    bench.run(6.5)
+    assert rover.item_contacts == 0
+
+
 def test_rotation_directions():
     bench = Bench()
     bench.wake()
@@ -154,6 +196,7 @@ def test_rotation_directions():
 
 def test_simple_mission_picks_everything_and_stops_precisely():
     report = simulate(small_config(), small_world(obstacles=[TREE]))
+    assert report.rover.collisions == 0 and report.rover.item_contacts == 0
     assert report.result.picked == list(report.plan.tour.item_ids)
     assert report.result.skipped == []
     assert report.result.returned_home
@@ -292,6 +335,28 @@ def test_replies_for_other_seqs_are_ignored():
     assert rover.true_pose == pytest.approx(clean_rover.true_pose)
 
 
+def test_long_leg_with_a_small_heading_error_ends_on_target():
+    # Regression (Monte Carlo, Dec 29): the 3 deg "good enough" heading skipped a 1.6 deg correction, and 8.75 m
+    # later the robot was 0.25 m sideways, in a blocked cell, and hit things when it turned there.
+    cfg = small_config()
+    world = small_world(items=())
+    plan = plan_mission(cfg, world)
+    rover = SimRover(Grid(12.0, 12.0, 0.25, True, 0.0), (6.125, 1.625, math.pi / 2), SimParams())
+    executive = Executive(cfg, world, plan, SimLink(rover), SimClock(rover), SimPose(rover))
+    executive.channel.wake()
+    start = rover.true_pose[:2]
+    target = (6.375, 10.375)  # 1.6 deg left of straight north, 8.75 m away
+    executive._drive_to(target)
+    x, y, _ = rover.true_pose
+    assert math.hypot(x - target[0], y - target[1]) <= 0.04
+    # What matters is the whole way there: the planner only checked clearance along the straight line,
+    # so the robot must never wander off it. The old code ended up 0.25 m off before correcting.
+    ux, uy = target[0] - start[0], target[1] - start[1]
+    length = math.hypot(ux, uy)
+    worst = max(abs((p[0] - start[0]) * uy - (p[1] - start[1]) * ux) / length for _, p, _ in rover.trace)
+    assert worst <= 0.05
+
+
 def test_on_pick_is_called_once_per_item_in_order():
     calls = []
     cfg = small_config()
@@ -307,3 +372,14 @@ def test_realistic_noise_preset_runs_to_completion():
     report = simulate(small_config(), small_world(obstacles=[TREE]), params=replace(NOISE["realistic"], seed=4))
     assert report.result.returned_home
     assert len(report.result.picked) + len(report.result.skipped) == 2
+
+
+def test_backing_out_retraces_the_track_when_straight_back_is_blocked():
+    """ Monte Carlo seed 56 (Dec 29): a hidden obstacle in a corridor; straight back hits a mapped obstacle. """
+    from walle_planner import montecarlo
+    row = montecarlo.one_run({"seed": 56, "noise": "none", "items": (5, 17), "obstacles": (8, 15), "hidden": (0, 3),
+                              "config": montecarlo.DEFAULT_CONFIG})
+    assert "error" not in row
+    assert row["detours"] >= 1
+    assert row["picked"] == row["planned"] == 13
+    assert row["home"] and row["collisions"] == 0 and row["item_contacts"] == 0

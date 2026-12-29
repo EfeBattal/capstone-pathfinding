@@ -62,8 +62,11 @@ class ExecutiveSettings :
     drive_speed_pct: int = 30
     turn_speed_pct: int = 30
     approach_speed_pct: int = 15
-    heading_tolerance_deg: float = 3.0
-    position_tolerance_m: float = 0.08
+    heading_tolerance_deg: float = 3.0     # for turns on the spot with no long drive after them
+    min_heading_tolerance_deg: float = 0.5 # turns can't be finer than ~0.4 deg (20 ms ticks at 30 %)
+    lateral_tolerance_m: float = 0.04      # max sideways drift a heading error may cause over one segment
+    max_segment_m: float = 2.0             # long legs are driven in segments, re-aiming between them
+    position_tolerance_m: float = 0.04     # must stay below the 0.05 m item-disk margin and the 0.15 m obstacle margin
     max_corrections: int = 3
     ack_timeout_s: float = 0.3
     final_margin_s: float = 1.0
@@ -72,7 +75,8 @@ class ExecutiveSettings :
     poll_s: float = 0.02
     unmapped_disk_m: float = 1.27          # largest unmapped obstacle (1.0 m) + cone uncertainty (0.27 m)
     known_obstacle_tolerance_m: float = 0.30
-    max_backup_m: float = 3.0
+    max_backup_m: float = 3.0           # most the robot reverses out of a new obstacle's disk, along its own track
+    track_moves: int = 64               # straight moves remembered for retracing
     max_detours_per_leg: int = 3
     seed: int | None = None                # for the random first seq; None = truly random
 
@@ -109,6 +113,7 @@ class Executive :
         self._approaches = dict(zip(plan.table.node_ids[1:], plan.table.cells[1:]))
         self._home_cell = plan.table.cells[0][0]
         self._unmapped = 0
+        self._track = []                # (x, y, heading, cmd) at the start of each recent straight move
         self.result = MissionResult()
         self.channel = CommandChannel(link, clock, settings, on_final = self._on_final)
 
@@ -218,24 +223,68 @@ class Executive :
             self._back_out()
 
     def _back_out(self) -> None :
-        """ Reverse along the current heading until the robot centre is in a free cell (I-02: it starts inside the disk). """
-        x, y, h = self._pose()
+        """
+        Retrace the robot's own track until its centre is in a free cell (I-02: a new obstacle's disk covers the
+        robot). Each recent straight move is undone in reverse order, so the robot only covers ground it has
+        already driven and only turns where it turned before. Reversing straight back instead can pass through
+        non-free cells it never drove (Monte Carlo seed 56, Dec 29: boxed in with a mapped obstacle behind).
+        """
         step = self.grid.cell_m / 2
+        travelled = 0.0
+        while self._track and travelled < self.s.max_backup_m :
+            sx, sy, sh, cmd = self._track[-1]
+            x, y, h = self._pose()
+            length = math.hypot(sx - x, sy - y)
+            free_at = None
+            d = 0.0
+            while d <= length :
+                f = d / length if length > 0 else 0.0
+                if self.grid.is_free(*self.grid.world_to_cell(x + f * (sx - x), y + f * (sy - y))) :
+                    free_at = d
+                    break
+                d += step
+            if free_at == 0.0 :
+                return
+            metres = length if free_at is None else min(length, free_at + step)   # land inside the free cell
+            metres = min(metres, self.s.max_backup_m - travelled)
+            if cmd == Cmd.FORWARD :
+                reverse, heading = Cmd.BACKWARD, (math.atan2(y - sy, x - sx) if length > step else sh)
+            else :
+                reverse, heading = Cmd.FORWARD, (math.atan2(sy - y, sx - x) if length > step else sh)
+            self._event("back_out", metres = metres, to = (sx, sy))
+            try :
+                if metres > 0 :
+                    tolerance = max(self.s.min_heading_tolerance_deg,
+                                    min(self.s.heading_tolerance_deg,
+                                        math.degrees(math.atan2(self.s.lateral_tolerance_m, metres))))
+                    self._turn_to(heading, tolerance)
+                    self._straight(reverse, metres, self.s.approach_speed_pct, track = False)
+            except _ObstacleStop as stop :
+                self._event("rear_stop", range_mm = stop.reply.range_mm)
+                return
+            travelled += metres
+            if free_at is not None :
+                return
+            self._track.pop()
+        x, y, h = self._pose()
+        if self.grid.is_free(*self.grid.world_to_cell(x, y)) :
+            return
+        # Out of track (e.g. a new obstacle near home on the first leg): reverse straight over ground not yet
+        # driven, the pre-Dec-29 behaviour. Only the robot centre's cells are checked, so this is the riskier path.
         distance = 0.0
         while distance <= self.s.max_backup_m :
-            bx, by = x - distance * math.cos(h), y - distance * math.sin(h)
-            if self.grid.is_free(*self.grid.world_to_cell(bx, by)) :
+            if self.grid.is_free(*self.grid.world_to_cell(x - distance * math.cos(h), y - distance * math.sin(h))) :
                 break
             distance += step
         else :
-            raise ExecutiveError(f"boxed in: no free cell within {self.s.max_backup_m} m behind ({x:.2f}, {y:.2f})")
-        if distance > 0 :
-            distance += step   # land inside the free cell, not on its edge
-            self._event("back_out", metres = distance)
-            try :
-                self._straight(Cmd.BACKWARD, distance, self.s.approach_speed_pct)
-            except _ObstacleStop as stop :
-                self._event("rear_stop", range_mm = stop.reply.range_mm)
+            raise ExecutiveError(f"boxed in: no free cell within {self.s.max_backup_m} m back along the track "
+                                 f"or straight behind ({x:.2f}, {y:.2f})")
+        distance += step
+        self._event("back_out_untracked", metres = distance)
+        try :
+            self._straight(Cmd.BACKWARD, distance, self.s.approach_speed_pct, track = False)
+        except _ObstacleStop as stop :
+            self._event("rear_stop", range_mm = stop.reply.range_mm)
 
     def _current_cell(self) -> int :
         """ The cell under the measured pose, or the nearest free one within 3 cells (drift can end a move just inside). """
@@ -255,24 +304,40 @@ class Executive :
     # --- motion --------------------------------------------------------------------------------
 
     def _drive_to(self, point) -> None :
-        for _ in range(self.s.max_corrections + 1) :
+        """
+        Drive to a point in segments of at most max_segment_m, re-aiming at the point before each one. The heading
+        must be good enough that the sideways error over the segment stays under lateral_tolerance_m: a 3 deg error
+        over a 10 m leg would put the robot 0.5 m off its planned line, outside the clearance the planner checked
+        (found in the Monte Carlo runs, Dec 29).
+        """
+        x, y, _ = self._pose()
+        budget = self.s.max_corrections + 1 + int(math.hypot(point[0] - x, point[1] - y) / self.s.max_segment_m)
+        for _ in range(budget) :
             x, y, _ = self._pose()
             distance = math.hypot(point[0] - x, point[1] - y)
             if distance <= self.s.position_tolerance_m :
                 return
-            self._turn_to(math.atan2(point[1] - y, point[0] - x))
-            self._straight(Cmd.FORWARD, distance, self.s.drive_speed_pct)
+            step = min(distance, self.s.max_segment_m)
+            tolerance = max(self.s.min_heading_tolerance_deg,
+                            min(self.s.heading_tolerance_deg, math.degrees(math.atan2(self.s.lateral_tolerance_m, step))))
+            self._turn_to(math.atan2(point[1] - y, point[0] - x), tolerance)
+            self._straight(Cmd.FORWARD, step, self.s.drive_speed_pct)
         self._event("tolerance_missed", target = point, pose = self._pose())
 
-    def _turn_to(self, heading: float) -> None :
+    def _turn_to(self, heading: float, tolerance_deg: float | None = None) -> None :
+        tolerance = self.s.heading_tolerance_deg if tolerance_deg is None else tolerance_deg
         for _ in range(self.s.max_corrections + 1) :
             delta = _wrap(heading - self._pose()[2])
-            if abs(math.degrees(delta)) <= self.s.heading_tolerance_deg :
+            if abs(math.degrees(delta)) <= tolerance :
                 return
             seconds = abs(math.degrees(delta)) / (self.cal.turn_dps_per_pct * self.s.turn_speed_pct)
             self._timed(Cmd.ROTATE_CCW if delta > 0 else Cmd.ROTATE_CW, self.s.turn_speed_pct, seconds)
 
-    def _straight(self, cmd: int, metres: float, speed: int) -> None :
+    def _straight(self, cmd: int, metres: float, speed: int, track: bool = True) -> None :
+        if track :
+            x, y, h = self._pose()
+            self._track.append((x, y, h, cmd))
+            del self._track[:-self.s.track_moves]
         self._timed(cmd, speed, metres / (self.cal.forward_mps_per_pct * speed))
 
     def _timed(self, cmd: int, speed: int, seconds: float) -> None :
