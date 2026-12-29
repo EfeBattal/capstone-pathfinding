@@ -61,3 +61,46 @@ def plot_mission(cfg: Config, world: World, plan: MissionPlan, path: Path) -> No
     fig.tight_layout()
     fig.savefig(path, dpi = 150)
     plt.close(fig)
+
+
+def plot_simulation(cfg: Config, world: World, report, hidden, path: Path) -> None :
+    """ A simulated mission: where the robot really went (solid) and where it thought it was (dashed). """
+    grid = build_grid(cfg, world)
+    fig, ax = plt.subplots(figsize = (8, 8))
+    ax.imshow(~grid.free, origin = "lower", extent = (0, grid.width_m, 0, grid.height_m),
+              cmap = "Greys", vmin = 0, vmax = 2.5, interpolation = "nearest")
+    for obstacle in world.obstacles :
+        if isinstance(obstacle, CircleObstacle) :
+            ax.add_patch(Circle((obstacle.x_m, obstacle.y_m), obstacle.radius_m, color = "black"))
+        else :
+            ax.add_patch(Polygon(obstacle.points_m, closed = True, color = "black"))
+    for obstacle in hidden :
+        ax.add_patch(Circle((obstacle.x_m, obstacle.y_m), obstacle.radius_m, color = "tab:red", alpha = 0.8))
+
+    picked = set(report.result.picked)
+    for item in world.items :
+        ax.plot(item.x_m, item.y_m, "o", color = "tab:green" if item.id in picked else "tab:red", markersize = 5)
+
+    trace = report.rover.trace + [(report.rover.time_s, report.rover.true_pose, report.rover.estimated_pose)]
+    ax.plot([t[1][0] for t in trace], [t[1][1] for t in trace], "-", color = "tab:blue", linewidth = 1.2, label = "true path")
+    ax.plot([t[2][0] for t in trace], [t[2][1] for t in trace], "--", color = "tab:orange", linewidth = 1.0,
+            label = "estimated path (flow + IMU)")
+    ax.plot(world.home.x_m, world.home.y_m, "s", color = "tab:purple", markersize = 8, label = "home")
+    ax.plot([], [], "o", color = "tab:green", label = "picked")
+    if report.result.skipped :
+        ax.plot([], [], "o", color = "tab:red", label = "skipped")
+    if hidden :
+        ax.plot([], [], "o", color = "tab:red", alpha = 0.8, label = "hidden obstacle")
+    ax.set_xlim(0, grid.width_m)
+    ax.set_ylim(0, grid.height_m)
+    ax.set_aspect("equal")
+    ax.set_xlabel("x (m, east)")
+    ax.set_ylabel("y (m, north)")
+    r = report.result
+    ok = sum(s.in_arm_window for s in report.stops)
+    ax.set_title(f"simulated: {len(r.picked)}/{len(report.plan.tour.item_ids)} picked, {r.detours} detours, "
+                 f"{ok}/{len(report.stops)} stops in arm window, {report.rover.time_s / 60:.1f} min")
+    ax.legend(loc = "upper right", fontsize = 8)
+    fig.tight_layout()
+    fig.savefig(path, dpi = 150)
+    plt.close(fig)

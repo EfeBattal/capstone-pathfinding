@@ -1,0 +1,51 @@
+# Open issues: path planning and its interfaces
+
+Living list of known problems, limitations and unconfirmed assumptions. Add a row when one shows up; move it to
+"Closed" with the date and how it was resolved. Severity: **H** blocks a requirement or the demo, **M** degrades
+results or needs a decision, **L** known limitation, documented.
+
+Last updated: 2026-12-29.
+
+## Open
+
+| ID | Sev | Issue | Why it matters | Owner | Next step / due |
+|---|---|---|---|---|---|
+| I-01 | H | Items closer than **0.34 m** to a wall or tall obstacle can't be picked. The fixed-length rail sweeps a 0.584 m circle around the turntable axis at every reach; with the 0.15 m margin the axis must be 0.734 m from anything, and it sits 0.40 m short of the item. Measured on the grid: skipped at 0.32 m, picked at 0.34 m. | Litter collects along walls and under benches: PP-5 (100 % collection) can't be met as written. | Efe + Carter/Charlotte | Options to evaluate: back away before rotating to the bin; obstacle heights in the map (low obstacles don't hit the raised rail); pick the rotation side away from the wall. Meanwhile define a "collectable item" in PP-5. Team meeting. |
+| I-03 | H | Arm v4 needs the final pose within **+-0.08 m forward, +-0.06 m sideways, +-5 deg** (or a camera re-measure of the item after stopping). Nobody owns the re-measure. Time-based (open-loop) driving won't reach that accuracy. | Picks miss. Also sets the success criterion for the dry-run test. | Carter / Xue (re-measure), Giannis (encoders) | Assign the re-measure owner by Jan 4. |
+| I-04 | H | **Localization indoors.** Plan changed Dec 29: an optical flow sensor (arrived, not yet soldered) for distance + the IMU for heading. Still open: the pose interface (x, y, heading, timestamp) and where the sensors are read (STM32 or Jetson), see I-27. | The executive closes the loop on this pose. | Xue + Efe | Solder + bring up the flow sensor; agree the interface. |
+| I-05 | M | **Wheel encoders**: exist on the Hydra, access method unknown (possibly over CAN). Drive commands stay time-based until then. | Distance error grows with every leg. | Giannis | Confirm the encoder interface. |
+| I-06 | H | **Firmware protocol bugs** (Dec 29 review): checksum is XOR, not the agreed CRC-8 (B1); a cached reply survives a Jetson restart and can be replayed as DONE for a new command (B2). | Jetson and STM32 can't talk (B1); the executive could believe it drove when it didn't (B2). | Giannis | Fix + emulator tests by Jan 2. |
+| I-07 | M | Obstacle stop not implemented in firmware (`SensorPollTask` empty, `STOPPED_OBSTACLE` never sent). | No hidden-obstacle detours on hardware. | Carter | Implement; must go through `CompleteCommand` with `sensor_id` / `range_mm`. |
+| I-08 | M | Rotation is commanded through the steering channel; direction (CW vs CCW) not verified on the Hydra. | Turns the wrong way = every heading wrong. | Giannis | Bench test: ROTATE_CW 30 % for 1 s. |
+| I-09 | M | Autonomous mode requires the RC transmitter on and in range (RC loss -> FAILSAFE). | Probably intended (dead-man switch); must be on the test checklist. | Giannis | Confirm intent. |
+| I-10 | M | Turntable axis 0.24 m ahead of robot centre **assumes the track footprint is centred on the lid** (not measured). | Every pick distance depends on it. | Charlotte | Measure during the build push. |
+| I-11 | M | `approach_clearance_m` (0.05) interpreted as "front face to item edge gap". Meaning was never written down. | Changes the near edge of the approach band. | Efe | Confirm. |
+| I-12 | M | Bin capacity unknown; the planner assumes one trip. | A capacity limit means trips home mid-mission: new ordering logic. | Carter | Capacity test once the box is bought. |
+| I-13 | M | Pick-result handoff undefined (PICK_DONE / PICK_MISSED / ARM_STOWED from the ESP32; route ESP32 -> STM32 -> Jetson or direct). Planner must wait for ARM_STOWED before driving (IL-9). | Executive can't sequence picks on hardware. | Carter + Giannis + Efe | Define the message and route. |
+| I-14 | M | TX2 timings were measured in power mode 0 (MAXN). The robot may run a lower mode on battery. Cold numba start is **5.5 s** (first run after a code change); cached start 0.5 s. | PP-1 margins shrink in a lower mode; first mission after a deploy pays 5.5 s. | Efe | Ask which mode the power budget allows; executive warms numba up at boot. |
+| I-15 | M | The working TX2 is at a friend's home (remote over Tailscale). The robot needs an onboard computer, powered from the 2 x 6S pack (~44 V) through a buck converter to 19 V. | No onboard compute = no autonomous run. | Efe (PM) | Decided Dec 29: a laptop runs dry run #1. TX2 on board still needed before the demo. |
+| I-16 | M | PP-1 never states an item count. TX2: 17 items 1.81 s, 30 items 2.67 s, 50 items 4.85 s (3 % margin). | A requirement must be testable. | Efe | Reword: "<= 5 s for up to 30 items on the TX2 (MAXN)". |
+| I-17 | M | The 1.0 m "largest unmapped obstacle" assumption is not yet confirmed with the advisors, and not yet written into `docs/map_format.md`. | Sets the detour disk size. | Efe | Confirm before DR3; add the section to the map format doc. |
+| I-18 | L | The map has no obstacle heights, so every obstacle is treated as taller than 1.25 m (worst case for the arm sweep). | Some low obstacles block approaches they wouldn't really block. | Efe | Post-DR3: optional `height_m` in the map format. |
+| I-19 | L | Cost table is set-to-set: it underestimates the real tour by ~4 % (look-ahead brought it down from 5-8 %). The reported route distance is the true one. | Order is chosen on a slightly optimistic table. | Efe | Documented; revisit only if it changes orders. |
+| I-20 | L | Cost table is built with every item present (paths avoid already-collected items). | Slightly pessimistic; route removes collected items, so reported distance is exact. | Efe | Documented. |
+| I-21 | L | A diagonal grid move can pass up to 0.021 m inside the inflation radius between cell centres. | Covered by the 0.15 m obstacle margin. | Efe | Documented. |
+| I-22 | L | Simulated annealing can't be told apart from plain hill-climbing at <= 12 items in the tests. | DR3 question: "is the annealing doing anything?" | Efe | Gap study, SA vs hill-climbing, n = 18-50. |
+| I-23 | L | One drive command lasts at most 65.5 s (uint16 ms); firmware loop is 20 ms, so a move can stop up to 20 ms late (~2 cm at 1 m/s). | Long legs need splitting. | Efe (executive) | Split legs in the executive. |
+| I-24 | L | Grid is 8-connected: raw cell paths are up to ~8 % longer than straight lines. | Smoothing removes most of it. | Efe | Documented. |
+| I-25 | H | **A 1.0 m ultrasonic stop distance false-stops on mapped obstacles.** Planned paths pass obstacles at the inflation clearance, and the angled front-corner sensors see them. Simulated on a 12-item map: 1.0 m -> 8/12 picked, 16 false stops; 0.5 m -> 11/12, 4; 0.3 m -> 12/12, 0. | The firmware stops again every time the robot moves on: items get skipped. | Giannis + Carter (firmware), Efe (Jetson) | Recommend: firmware hard stop at <= 0.3 m; detection farther out comes from range telemetry and is judged on the Jetson against the map (stop only for unmapped echoes). The sim now defaults to 0.3 m. |
+| I-26 | H | **Dead-reckoning drift can't be corrected by the closed loop.** Simulated (ASSUMED error sizes): drive calibration errors are fully absorbed (12/12 stops in the arm window), but a 2 % optical-flow scale error gives a median stop error of 0.64 m, and IMU heading drift of 0.05 deg/sqrt(s) gives 0.50 m (0.2 deg/sqrt(s): 1.21 m). | The +-0.08 m arm window needs a local measurement at each item. | Xue + Carter | Camera re-measure of the item after each stop (I-03) or absolute fixes (markers); measure the real flow scale and IMU drift on the atrium floor. |
+| I-27 | H | **No pose telemetry message.** The executive needs the pose (x, y, heading, timestamp) at >= 10 Hz. If the flow sensor and IMU are read by the STM32 this is a new 0xCC packet; if by the Jetson/laptop, it's wiring + a driver. | No pose = open loop only. | Giannis + Xue + Efe | Decide where the sensors are read; define the packet. |
+| I-28 | M | Optical flow on a **uniform, low-texture floor** (the atrium) can lose tracking; it also depends on mounting height and lighting. | No distance measurement = no localization. | Xue | Test the sensor on the atrium floor as soon as it's soldered. |
+| I-29 | M | The front ultrasonics may **see the litter item itself** during the final approach: the front face ends 0.11 m from the item's edge, inside the 0.3 m stop distance. Depends on the sensor height vs. item height. The sim assumes items are not seen. | Final approach stops short of the pick pose. | Carter / Charlotte (mounting), Efe | Check mount height; if needed, a firmware "approach" mode that ignores the front centre sensor below a short range. |
+| I-30 | M | The flow sensor is offset from the rotation centre, so it sees motion during on-the-spot turns. | Turns corrupt the distance estimate. | Xue | Compensate with IMU yaw rate x offset wherever the pose is integrated. |
+| I-31 | L | Ultrasonic positions are ASSUMED in the sim and in the executive's detection-point maths: front centre (0.49, 0), front corners (0.49, +-0.35) angled 20 deg outward, rear centre; cone half-angle 12 deg. | Wrong positions = detours around the wrong spot. | Charlotte / Carter | Measure the real mounting; update `executive._SENSORS` and `sim.SENSORS`. |
+
+## Closed
+
+| ID | Closed | Issue | Resolution |
+|---|---|---|---|
+| C-01 | 2026-12-29 | Robot paths could run over other litter. | Item disks (turn radius + item radius + 0.05 m) added to the grid; removed as items are collected. |
+| C-02 | 2026-12-29 | Stopping at a cell centre can't meet the arm's +-0.08 m tolerance. | Two-stage approach: grid path to an approach cell, then a straight final move to the exact pick pose. |
+| C-03 | 2026-12-29 | Global planning on the TX2 took 9.5 s at 50 items. | Surely-free mask for smoothing + windowed item disks: 4.85 s at 50 items, 1.81 s at 17. |
+| C-04 | 2026-12-29 | After a detection the robot centre is inside its own detour region (was I-02). | Executive backs out along its heading until it stands in a free cell, then replans. Tested in simulation only; unverified on hardware. |
