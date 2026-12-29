@@ -22,7 +22,10 @@ class Grid :
 
     clearance_m[iy, ix]: distance (m) from the cell centre to the nearest obstacle surface or map edge.
                          Negative inside an obstacle, inf when there is nothing to hit.
-    free[iy, ix]:        True when the robot centre may be there, i.e. clearance_m >= inflation_radius_m.
+    free[iy, ix]:        True when the robot centre may be there: clearance_m >= inflation_radius_m
+                         and outside every item disk.
+    item_disks:          uncollected litter, {item_id: (x_m, y_m, radius_m)}. The robot centre stays radius_m
+                         from each one so the body never runs it over. Not grown by the inflation radius.
     version:             goes up by 1 every time free changes. Search graphs use it to notice they are stale.
     """
 
@@ -42,6 +45,7 @@ class Grid :
         self.inflation_radius_m = float(inflation_radius_m)
         self.obstacles = tuple(obstacles)
         self.version = 0
+        self.item_disks = {}
 
         xs = (np.arange(self.nx) + 0.5) * self.cell_m
         ys = (np.arange(self.ny) + 0.5) * self.cell_m
@@ -49,6 +53,7 @@ class Grid :
 
         self.clearance_m = self.clearance_at(self._x_centres, self._y_centres)
         self.free = self.clearance_m >= self.inflation_radius_m
+        self._item_blocked = np.zeros(self.shape, dtype=bool)
 
     @property
     def shape(self) -> tuple[int, int] :
@@ -110,11 +115,7 @@ class Grid :
         The executive picks the radius: the largest unmapped obstacle plus the sensor's position uncertainty.
         Returns how many cells went from free to blocked. Raises ValueError for bad values or a repeated id.
         """
-        for name, value in (("x_m", x_m), ("y_m", y_m), ("radius_m", radius_m)) :
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) :
-                raise ValueError(f"blocked disk {name} must be a finite number, got {value!r}")
-        if radius_m <= 0 :
-            raise ValueError(f"blocked disk radius_m must be > 0, got {radius_m}")
+        _check_disk(x_m, y_m, radius_m, "blocked disk")
         if any(obstacle.id == obstacle_id for obstacle in self.obstacles) :
             raise ValueError(f"obstacle id {obstacle_id!r} is already in the grid")
 
@@ -128,10 +129,68 @@ class Grid :
         self.version += 1
         return int(newly_blocked.sum())
 
+    def add_item_disk(self, item_id: str, x_m: float, y_m: float, radius_m: float) -> int :
+        """
+        Mark an uncollected item: the robot centre must stay at least radius_m from it.
+        build_grid() passes turn radius + item radius + approach_clearance_m, which already accounts for
+        the robot's size, so item disks are NOT grown by the inflation radius (that would block the item's
+        own approach cells). Returns how many cells went from free to blocked.
+        Raises ValueError for bad values or an item that already has a disk.
+        """
+        _check_disk(x_m, y_m, radius_m, "item disk")
+        if item_id in self.item_disks :
+            raise ValueError(f"item {item_id!r} already has a disk in the grid")
+        disk = self._disk_mask(x_m, y_m, radius_m)
+        newly_blocked = self.free & disk
+
+        self.item_disks[item_id] = (float(x_m), float(y_m), float(radius_m))
+        self._item_blocked = self._item_blocked | disk
+        self.free = self.free & ~disk
+        self.version += 1
+        return int(newly_blocked.sum())
+
+    def remove_item_disk(self, item_id: str) -> int :
+        """ The item was collected: drop its disk. Returns how many cells became free again. Raises KeyError if unknown. """
+        if item_id not in self.item_disks :
+            raise KeyError(f"no item disk {item_id!r} in the grid")
+        del self.item_disks[item_id]
+        before = self.free
+
+        # Rebuild the item layer from the disks that are left: another item's disk may overlap this one.
+        self._item_blocked = np.zeros(self.shape, dtype=bool)
+        for x_m, y_m, radius_m in self.item_disks.values() :
+            self._item_blocked = self._item_blocked | self._disk_mask(x_m, y_m, radius_m)
+        self.free = (self.clearance_m >= self.inflation_radius_m) & ~self._item_blocked
+        self.version += 1
+        return int((self.free & ~before).sum())
+
+    def in_item_disk(self, x_m, y_m, ignore: str | None = None) :
+        """
+        True where point(s) (x, y) are inside any item disk other than `ignore`.
+        approach.py uses it so the final move toward one item doesn't run over another.
+        """
+        xs = np.asarray(x_m, dtype=float)
+        ys = np.asarray(y_m, dtype=float)
+        inside = np.zeros(np.broadcast(xs, ys).shape, dtype=bool)
+        for item_id, (x, y, radius) in self.item_disks.items() :
+            if item_id != ignore :
+                inside = inside | (np.hypot(xs - x, ys - y) < radius)
+        if inside.ndim == 0 :
+            return bool(inside)
+        return inside
+
+    def _disk_mask(self, x_m: float, y_m: float, radius_m: float) -> np.ndarray :
+        """ Cells whose centre is closer than radius_m to (x, y). """
+        return (np.hypot(self._x_centres - x_m, self._y_centres - y_m) < radius_m)
+
 
 def build_grid(cfg: Config, world: World) -> Grid :
-    """ The grid for this config and map: known obstacles drawn and grown by the inflation radius. """
-    return Grid(
+    """
+    The grid for this config and map: known obstacles drawn and grown by the inflation radius,
+    plus a disk around every item so paths don't run over litter (remove_item_disk() once it is collected).
+    Every item gets a disk, even ones the planner will skip: a too-heavy item is still on the floor.
+    """
+    grid = Grid(
         width_m = cfg.grid.width_m,
         height_m = cfg.grid.height_m,
         cell_m = cfg.grid.cell_m,
@@ -139,6 +198,14 @@ def build_grid(cfg: Config, world: World) -> Grid :
         inflation_radius_m = cfg.inflation_radius_m,
         obstacles = world.obstacles
     )
+    for item in world.items :
+        grid.add_item_disk(item.id, item.x_m, item.y_m, item_disk_radius(cfg, item))
+    return grid
+
+
+def item_disk_radius(cfg: Config, item) -> float :
+    """ How close the robot centre may come to an item: turning on the spot there must not touch it. """
+    return (cfg.robot.turn_radius_m + item.radius_m + cfg.safety.approach_clearance_m)
 
 
 def obstacle_distance(obstacle: Obstacle, xs, ys) -> np.ndarray :
@@ -148,6 +215,15 @@ def obstacle_distance(obstacle: Obstacle, xs, ys) -> np.ndarray :
     if isinstance(obstacle, PolygonObstacle) :
         return _polygon_distance(obstacle.points_m, xs, ys)
     raise TypeError(f"unknown obstacle type {type(obstacle).__name__}")
+
+
+def _check_disk(x_m, y_m, radius_m, what: str) -> None :
+    """ Raises ValueError unless x, y, radius are finite numbers and radius > 0. """
+    for name, value in (("x_m", x_m), ("y_m", y_m), ("radius_m", radius_m)) :
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) :
+            raise ValueError(f"{what} {name} must be a finite number, got {value!r}")
+    if radius_m <= 0 :
+        raise ValueError(f"{what} radius_m must be > 0, got {radius_m}")
 
 
 def _cell_count(length_m: float, cell_m: float, where: str) -> int :

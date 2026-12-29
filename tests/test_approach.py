@@ -38,7 +38,7 @@ from walle_planner.approach import (
     plan_approaches,
 )
 from walle_planner.config import config_from_dict, load_config
-from walle_planner.grid import Grid, build_grid
+from walle_planner.grid import Grid, build_grid, item_disk_radius
 from walle_planner.world import CircleObstacle, Item, PolygonObstacle, load_world
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -240,6 +240,38 @@ def test_final_move_rule_rejects_a_free_cell():
     assert grid.clearance_at(*axis) >= cfg.sweep_clearance_m
     assert cell not in approach_cells(grid, cfg, it)
     assert cell in approach_cells(grid0, cfg, it)
+
+
+def test_other_item_blocks_cells_in_its_disk_but_own_disk_does_not():
+    # can-b sits 1.0 m east of can-a. Its disk (0.692 m) covers some of can-a's east-side cells,
+    # but can-a's own disk never blocks can-a's approach cells (they start exactly at its radius).
+    cfg = make_config()
+    a, b = item(item_id="a"), item(x=3.5, item_id="b")
+    open_cells = set(approach_cells(make_grid(cfg), cfg, a))
+    grid = make_grid(cfg)
+    grid.add_item_disk("a", a.x_m, a.y_m, item_disk_radius(cfg, a))
+    assert set(approach_cells(grid, cfg, a)) == open_cells  # own disk: no effect
+    grid.add_item_disk("b", b.x_m, b.y_m, item_disk_radius(cfg, b))
+    with_b = set(approach_cells(grid, cfg, a))
+    assert with_b < open_cells
+    for cell in open_cells - with_b:
+        x, y = grid.cell_to_world(*grid.cell_from_id(cell))
+        assert x > 2.5  # only east-side cells were lost
+
+
+def test_final_move_must_not_run_over_another_item():
+    # Cell (13, 10) drives west toward can-a. A second can whose disk covers the END of that move
+    # (but not the cell itself) must reject the cell.
+    cfg = make_config()
+    a = item(item_id="a")
+    grid = make_grid(cfg)
+    cell = grid.cell_id(13, 10)
+    pose = pick_pose(grid, cfg, cell, a)
+    nx, ny = math.sin(pose.heading_rad), -math.cos(pose.heading_rad)
+    b = item(x=pose.x_m + 0.68 * nx, y=pose.y_m + 0.68 * ny, item_id="b")  # 0.68 < 0.692 from the pose
+    grid.add_item_disk("b", b.x_m, b.y_m, item_disk_radius(cfg, b))
+    assert grid.is_free(13, 10)  # the cell is outside b's disk...
+    assert cell not in approach_cells(grid, cfg, a)  # ...but the final move ends inside it
 
 
 def test_every_cell_meets_all_rules_on_the_example_map():

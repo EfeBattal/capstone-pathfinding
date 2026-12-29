@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 from walle_planner.config import ConfigError, load_config
-from walle_planner.grid import Grid, build_grid, obstacle_distance
+from walle_planner.grid import Grid, build_grid, item_disk_radius, obstacle_distance
 from walle_planner.world import CircleObstacle, PolygonObstacle, load_world
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -245,10 +245,108 @@ def test_default_inflation_around_the_example_tree():
     assert grid.free[100, 3]
 
 
-def test_items_are_not_obstacles():
-    grid = build_grid(load_config(DEFAULT_CONFIG), load_world(EXAMPLE_MAP))
-    assert grid.is_free(*grid.world_to_cell(5.0, 8.0))  # can-1
-    assert grid.is_free(*grid.world_to_cell(30.0, 25.0))  # bottle-1
+def test_example_items_get_disks_from_build_grid():
+    cfg = load_config(DEFAULT_CONFIG)
+    grid = build_grid(cfg, load_world(EXAMPLE_MAP))
+    assert set(grid.item_disks) == {"can-1", "bottle-1"}
+    x, y, r = grid.item_disks["can-1"]
+    assert (x, y) == (5.0, 8.0)
+    assert r == pytest.approx(item_disk_radius(cfg, load_world(EXAMPLE_MAP).items[0]))
+    assert r == pytest.approx(math.hypot(0.49, 0.35) + 0.04 + 0.05)  # 0.692
+    assert not grid.is_free(*grid.world_to_cell(5.0, 8.0))  # the robot centre can't sit on the can
+    assert grid.is_free(*grid.world_to_cell(5.0, 8.8))  # cell centre (5.125, 8.875): 0.884 m away
+
+
+# --- item disks ----------------------------------------------------------------
+
+
+def test_item_disk_blocks_cells_closer_than_its_radius():
+    # Disk radius 1.2 at (2.5, 2.5): the centre cell (0.0) and its 4 straight neighbours (1.0) are
+    # blocked; the diagonal neighbours (1.414) are not. Item disks are NOT grown by the inflation radius.
+    grid = small_grid(inflation=1.0)
+    assert grid.add_item_disk("can", 2.5, 2.5, 1.2) == 5
+    expected_blocked = np.zeros((5, 5), dtype=bool)
+    expected_blocked[2, 1:4] = True
+    expected_blocked[1:4, 2] = True
+    np.testing.assert_array_equal(~grid.free, expected_blocked)
+    assert np.all(np.isinf(grid.clearance_m))  # item disks don't change obstacle clearance
+
+
+def test_cell_exactly_at_item_disk_radius_is_free():
+    grid = small_grid()
+    grid.add_item_disk("can", 2.5, 2.5, 1.0)
+    assert grid.free[2, 3]  # centre (3.5, 2.5): exactly 1.0 away
+    assert not grid.free[2, 2]
+
+
+def test_remove_item_disk_frees_its_cells():
+    grid = small_grid()
+    grid.add_item_disk("can", 2.5, 2.5, 1.2)
+    assert grid.remove_item_disk("can") == 5
+    assert grid.free.all()
+    assert grid.item_disks == {}
+
+
+def test_remove_item_disk_keeps_an_overlapping_item_and_obstacles():
+    grid = small_grid([CircleObstacle(id="post", x_m=0.5, y_m=0.5, radius_m=0.2)], inflation=0.1)
+    grid.add_item_disk("a", 2.5, 2.5, 1.2)
+    grid.add_item_disk("b", 3.5, 2.5, 1.2)
+    # (3, 2) is inside both disks; removing "a" must not free it, and the post's cell stays blocked.
+    grid.remove_item_disk("a")
+    assert not grid.free[2, 3]
+    assert not grid.free[2, 2]
+    assert grid.free[1, 2]  # (2.5, 1.5) is 1.414 from b: free now that a is gone
+    assert not grid.free[0, 0]  # the post
+
+
+def test_item_disks_bump_version():
+    grid = small_grid()
+    grid.add_item_disk("a", 1.0, 1.0, 0.5)
+    grid.remove_item_disk("a")
+    assert grid.version == 2
+
+
+def test_blocked_disk_after_item_disk_keeps_both():
+    grid = small_grid(inflation=0.4)
+    grid.add_item_disk("can", 1.5, 2.5, 0.6)  # blocks (1, 2) only
+    # Disk at (3.9, 2.5) r 0.2: cell (3, 2) (centre 3.5) is 0.2 from its edge, so it is blocked by the
+    # 0.4 m inflation alone, not by the disk itself. Cell (4, 2) is exactly 0.4 away: free.
+    assert grid.add_blocked_disk(3.9, 2.5, 0.2, "unmapped-1") == 1
+    assert not grid.free[2, 1] and not grid.free[2, 3]
+    grid.remove_item_disk("can")
+    assert grid.free[2, 1]
+    assert not grid.free[2, 3]  # the runtime obstacle and its inflation survive the item layer being rebuilt
+
+
+def test_in_item_disk_with_ignore():
+    grid = small_grid()
+    grid.add_item_disk("a", 1.0, 1.0, 0.5)
+    grid.add_item_disk("b", 4.0, 4.0, 0.5)
+    assert grid.in_item_disk(1.1, 1.0) is True
+    assert grid.in_item_disk(1.1, 1.0, ignore="a") is False
+    assert grid.in_item_disk(2.5, 2.5) is False
+    np.testing.assert_array_equal(grid.in_item_disk(np.array([1.0, 4.0, 2.5]), np.array([1.0, 4.0, 2.5]), ignore="b"),
+                                  [True, False, False])
+
+
+def test_item_disk_repeated_id_rejected():
+    grid = small_grid()
+    grid.add_item_disk("a", 1.0, 1.0, 0.5)
+    with pytest.raises(ValueError, match="already has a disk"):
+        grid.add_item_disk("a", 2.0, 2.0, 0.5)
+
+
+def test_remove_unknown_item_disk_rejected():
+    with pytest.raises(KeyError, match="no item disk"):
+        small_grid().remove_item_disk("ghost")
+
+
+@pytest.mark.parametrize("x, y, r", [(float("nan"), 1.0, 0.5), (1.0, 1.0, 0.0), (True, 1.0, 0.5)])
+def test_item_disk_bad_values_rejected(x, y, r):
+    grid = small_grid()
+    with pytest.raises(ValueError, match="item disk"):
+        grid.add_item_disk("a", x, y, r)
+    assert grid.item_disks == {} and grid.version == 0
 
 
 def test_is_free_outside_the_grid_is_false():

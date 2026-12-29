@@ -12,7 +12,7 @@ import math
 import numpy as np
 
 from walle_planner.config import Config
-from walle_planner.grid import Grid
+from walle_planner.grid import Grid, item_disk_radius
 from walle_planner.world import Item
 
 # Reasons an item is skipped. The planner reports these instead of failing the whole mission.
@@ -58,8 +58,7 @@ def cell_band(cfg: Config, item: Item) -> tuple[float, float] :
              (turn radius + item radius + approach_clearance_m). The final move is therefore always forward.
     Farthest: pick distance + approach_move_max_m.
     """
-    turn_clear = cfg.robot.turn_radius_m + item.radius_m + cfg.safety.approach_clearance_m
-    closest = max(pick_distance(cfg), turn_clear)
+    closest = max(pick_distance(cfg), item_disk_radius(cfg, item))
     return (closest, pick_distance(cfg) + cfg.safety.approach_move_max_m)
 
 
@@ -83,7 +82,8 @@ def approach_cells(grid: Grid, cfg: Config, item: Item) -> tuple[int, ...] :
     Every cell where the grid path may end for this item:
       1. the distance to the item is inside cell_band()
       2. the cell is free (the robot can be there and turn on the spot)
-      3. the straight final move from the cell to the pick pose stays in free space
+      3. the straight final move from the cell to the pick pose stays in free space and out of
+         every other item's disk (it may enter this item's own disk: it is driving up to it)
       4. at the pick pose, the arm's sweep circle (centred on the turntable axis) is clear:
          clearance at the axis >= sweep_clearance_m
     Returns sorted flat ids. Empty when the item can't be picked from anywhere.
@@ -125,6 +125,7 @@ def approach_cells(grid: Grid, cfg: Config, item: Item) -> tuple[int, ...] :
     path_x = xs[:, None] + ux[:, None] * move[:, None] * t[None, :]
     path_y = ys[:, None] + uy[:, None] * move[:, None] * t[None, :]
     ok &= np.all(grid.clearance_at(path_x, path_y) >= grid.inflation_radius_m, axis=1)
+    ok &= ~np.any(grid.in_item_disk(path_x, path_y, ignore = item.id), axis=1)
 
     cells = iys[ok] * grid.nx + ixs[ok]
     return tuple(sorted(int(c) for c in cells))
