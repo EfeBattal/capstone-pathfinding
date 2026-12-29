@@ -35,6 +35,7 @@ POSITIVE_NUMBER_FIELDS = [
     ("safety", "obstacle_margin_m"),
     ("safety", "approach_clearance_m"),
     ("safety", "approach_tolerance_m"),
+    ("safety", "approach_move_max_m"),
     ("safety", "max_unmapped_obstacle_m"),
     ("items", "payload_limit_kg"),
     ("ordering", "sa_final_temp_ratio"),
@@ -102,11 +103,11 @@ def test_derived_values_match_hand_calculation(raw):
 
     assert cfg.robot.half_length_m == pytest.approx(0.49)                 # 0.98 / 2
     assert cfg.robot.turn_radius_m == pytest.approx(0.60216, abs=1e-5)    # sqrt(0.49^2 + 0.35^2)
-    assert cfg.arm.min_reach_from_center_m == pytest.approx(0.54)         # 0.39 + 0.15
-    assert cfg.arm.nominal_reach_from_center_m == pytest.approx(0.72)     # 0.39 + 0.33
-    assert cfg.arm.max_reach_from_center_m == pytest.approx(0.89)         # 0.39 + 0.50
+    assert cfg.arm.min_reach_from_center_m == pytest.approx(0.49)         # 0.24 + 0.25
+    assert cfg.arm.nominal_reach_from_center_m == pytest.approx(0.64)     # 0.24 + 0.40
+    assert cfg.arm.max_reach_from_center_m == pytest.approx(0.74)         # 0.24 + 0.50
     assert cfg.inflation_radius_m == pytest.approx(0.75216, abs=1e-5)     # 0.60216 + 0.15 + 0.0
-    assert cfg.sweep_clearance_m == pytest.approx(0.71)                   # 0.56 + 0.15 + 0.0
+    assert cfg.sweep_clearance_m == pytest.approx(0.734)                  # 0.584 + 0.15 + 0.0
 
 
 def test_localization_error_adds_to_both_clearances(raw):
@@ -115,7 +116,7 @@ def test_localization_error_adds_to_both_clearances(raw):
     cfg = config_from_dict(raw)
 
     assert cfg.inflation_radius_m == pytest.approx(1.25216, abs=1e-5)     # 0.60216 + 0.15 + 0.5
-    assert cfg.sweep_clearance_m == pytest.approx(1.21)                   # 0.56 + 0.15 + 0.5
+    assert cfg.sweep_clearance_m == pytest.approx(1.234)                  # 0.584 + 0.15 + 0.5
 
 
 def test_turn_radius_matches_formula_for_other_sizes(raw):
@@ -269,10 +270,10 @@ def test_top_level_must_be_a_mapping(bad_top_level):
 @pytest.mark.parametrize(
     "key, value",
     [
-        ("reach_min_m", 0.40),     # 0.40 > nominal 0.33
-        ("reach_min_m", 0.33),     # equal to nominal: must be strictly less
+        ("reach_min_m", 0.45),     # 0.45 > nominal 0.40
+        ("reach_min_m", 0.40),     # equal to nominal: must be strictly less
         ("reach_nominal_m", 0.55), # 0.55 > max 0.50
-        ("reach_max_m", 0.60),     # 0.60 > sweep radius 0.56
+        ("reach_max_m", 0.60),     # 0.60 > sweep radius 0.584
     ],
 )
 def test_arm_reach_order_is_enforced(raw, key, value):
@@ -283,22 +284,22 @@ def test_arm_reach_order_is_enforced(raw, key, value):
 
 
 def test_reach_max_may_equal_sweep_radius(raw):
-    raw["arm"]["reach_max_m"] = 0.56   # == sweep_radius_m; stop band end 0.87 <= 0.95
+    raw["arm"]["reach_max_m"] = 0.584   # == sweep_radius_m; stop band end 0.72 <= 0.824
 
     cfg = config_from_dict(raw)
 
-    assert cfg.arm.reach_max_m == 0.56
+    assert cfg.arm.reach_max_m == 0.584
 
 
 def test_stop_band_start_must_be_within_reach(raw):
-    raw["arm"]["reach_nominal_m"] = 0.20   # band start 0.59 - 0.15 = 0.44 < min reach 0.54
+    raw["arm"]["reach_nominal_m"] = 0.30   # band start 0.54 - 0.08 = 0.46 < min reach 0.49
 
     with pytest.raises(ConfigError, match="starts the stop band"):
         config_from_dict(raw)
 
 
 def test_stop_band_end_must_be_within_reach(raw):
-    raw["arm"]["reach_nominal_m"] = 0.45   # band end 0.84 + 0.15 = 0.99 > max reach 0.89
+    raw["arm"]["reach_nominal_m"] = 0.45   # band end 0.69 + 0.08 = 0.77 > max reach 0.74
 
     with pytest.raises(ConfigError, match="ends the stop band"):
         config_from_dict(raw)

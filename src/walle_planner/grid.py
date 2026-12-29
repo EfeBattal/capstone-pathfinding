@@ -1,0 +1,189 @@
+""" Occupancy grid: the map turned into cells where the robot centre may or may not be. """
+import math
+import numpy as np
+
+from walle_planner.config import Config, ConfigError
+from walle_planner.world import CircleObstacle, PolygonObstacle, World
+
+Obstacle = CircleObstacle | PolygonObstacle
+
+_CELL_COUNT_TOLERANCE = 1e-6   # relative; 50.0 / 0.25 must count as exactly 200 cells
+
+
+class Grid :
+    """
+    The planning area as ny x nx square cells. Build with build_grid().
+
+    Conventions every other module relies on:
+      - A cell is (ix, iy). ix counts east from the west edge, iy counts north from the south edge.
+      - Arrays are indexed [iy, ix] (row = north index, column = east index).
+      - A cell's flat id is iy * nx + ix. The search graph uses flat ids.
+      - A cell stands for "the robot centre is at this cell's centre point".
+
+    clearance_m[iy, ix]: distance (m) from the cell centre to the nearest obstacle surface or map edge.
+                         Negative inside an obstacle, inf when there is nothing to hit.
+    free[iy, ix]:        True when the robot centre may be there, i.e. clearance_m >= inflation_radius_m.
+    version:             goes up by 1 every time free changes. Search graphs use it to notice they are stale.
+    """
+
+    def __init__(self, width_m: float, height_m: float, cell_m: float, boundary_is_obstacle: bool,
+                 inflation_radius_m: float, obstacles: tuple[Obstacle, ...] = ()) :
+        if not (math.isfinite(cell_m) and cell_m > 0) :
+            raise ValueError(f"cell_m must be a finite number > 0, got {cell_m}")
+        if not (math.isfinite(inflation_radius_m) and inflation_radius_m >= 0) :
+            raise ValueError(f"inflation_radius_m must be a finite number >= 0, got {inflation_radius_m}")
+
+        self.nx = _cell_count(width_m, cell_m, "grid.width_m")
+        self.ny = _cell_count(height_m, cell_m, "grid.height_m")
+        self.width_m = float(width_m)
+        self.height_m = float(height_m)
+        self.cell_m = float(cell_m)
+        self.boundary_is_obstacle = boundary_is_obstacle
+        self.inflation_radius_m = float(inflation_radius_m)
+        self.obstacles = tuple(obstacles)
+        self.version = 0
+
+        xs = (np.arange(self.nx) + 0.5) * self.cell_m
+        ys = (np.arange(self.ny) + 0.5) * self.cell_m
+        self._x_centres, self._y_centres = np.meshgrid(xs, ys)   # both shaped (ny, nx)
+
+        self.clearance_m = self.clearance_at(self._x_centres, self._y_centres)
+        self.free = self.clearance_m >= self.inflation_radius_m
+
+    @property
+    def shape(self) -> tuple[int, int] :
+        """ (ny, nx), the shape of clearance_m and free """
+        return (self.ny, self.nx)
+
+    @property
+    def cell_count(self) -> int :
+        return (self.nx * self.ny)
+
+    def world_to_cell(self, x_m: float, y_m: float) -> tuple[int, int] :
+        """ The cell (ix, iy) that contains point (x, y). It can be outside the grid: check in_bounds(). """
+        return (math.floor(x_m / self.cell_m), math.floor(y_m / self.cell_m))
+
+    def cell_to_world(self, ix: int, iy: int) -> tuple[float, float] :
+        """ Centre point (x, y) of cell (ix, iy), in metres. """
+        return ((ix + 0.5) * self.cell_m, (iy + 0.5) * self.cell_m)
+
+    def in_bounds(self, ix: int, iy: int) -> bool :
+        return (0 <= ix < self.nx and 0 <= iy < self.ny)
+
+    def is_free(self, ix: int, iy: int) -> bool :
+        """ True if (ix, iy) is inside the grid and the robot centre may be there. """
+        return (self.in_bounds(ix, iy) and bool(self.free[iy, ix]))
+
+    def cell_id(self, ix: int, iy: int) -> int :
+        """ Flat id of cell (ix, iy). Raises ValueError outside the grid. """
+        if not self.in_bounds(ix, iy) :
+            raise ValueError(f"cell ({ix}, {iy}) is outside the {self.nx} x {self.ny} grid")
+        return (iy * self.nx + ix)
+
+    def cell_from_id(self, cell: int) -> tuple[int, int] :
+        """ (ix, iy) of a flat cell id. Raises ValueError for an id outside the grid. """
+        if not 0 <= cell < self.cell_count :
+            raise ValueError(f"cell id {cell} is outside the grid (0 to {self.cell_count - 1})")
+        iy, ix = divmod(int(cell), self.nx)
+        return (ix, iy)
+
+    def clearance_at(self, x_m, y_m) :
+        """
+        Exact distance (m) from point(s) (x, y) to the nearest obstacle surface or map edge.
+        Negative inside an obstacle, inf when there is nothing to hit.
+        Takes numbers or numpy arrays. approach.py uses it to check the arm sweep at points that are not cell centres.
+        """
+        xs = np.asarray(x_m, dtype=float)
+        ys = np.asarray(y_m, dtype=float)
+        clearance = np.full(np.broadcast(xs, ys).shape, np.inf)
+        if self.boundary_is_obstacle :
+            clearance = np.minimum(clearance, _boundary_distance(xs, ys, self.width_m, self.height_m))
+        for obstacle in self.obstacles :
+            clearance = np.minimum(clearance, obstacle_distance(obstacle, xs, ys))
+        if clearance.ndim == 0 :
+            return float(clearance)
+        return clearance
+
+    def add_blocked_disk(self, x_m: float, y_m: float, radius_m: float, obstacle_id: str) -> int :
+        """
+        Add an obstacle found at runtime (not on the map) as a disk, and grow it like any other obstacle.
+        The executive picks the radius: the largest unmapped obstacle plus the sensor's position uncertainty.
+        Returns how many cells went from free to blocked. Raises ValueError for bad values or a repeated id.
+        """
+        for name, value in (("x_m", x_m), ("y_m", y_m), ("radius_m", radius_m)) :
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) :
+                raise ValueError(f"blocked disk {name} must be a finite number, got {value!r}")
+        if radius_m <= 0 :
+            raise ValueError(f"blocked disk radius_m must be > 0, got {radius_m}")
+        if any(obstacle.id == obstacle_id for obstacle in self.obstacles) :
+            raise ValueError(f"obstacle id {obstacle_id!r} is already in the grid")
+
+        disk = CircleObstacle(id = obstacle_id, x_m = float(x_m), y_m = float(y_m), radius_m = float(radius_m))
+        distance = obstacle_distance(disk, self._x_centres, self._y_centres)
+        newly_blocked = self.free & (distance < self.inflation_radius_m)
+
+        self.obstacles = self.obstacles + (disk,)
+        self.clearance_m = np.minimum(self.clearance_m, distance)
+        self.free = self.free & ~newly_blocked
+        self.version += 1
+        return int(newly_blocked.sum())
+
+
+def build_grid(cfg: Config, world: World) -> Grid :
+    """ The grid for this config and map: known obstacles drawn and grown by the inflation radius. """
+    return Grid(
+        width_m = cfg.grid.width_m,
+        height_m = cfg.grid.height_m,
+        cell_m = cfg.grid.cell_m,
+        boundary_is_obstacle = cfg.grid.boundary_is_obstacle,
+        inflation_radius_m = cfg.inflation_radius_m,
+        obstacles = world.obstacles
+    )
+
+
+def obstacle_distance(obstacle: Obstacle, xs, ys) -> np.ndarray :
+    """ Signed distance from each point to the obstacle's surface: negative inside, 0 on it, positive outside. """
+    if isinstance(obstacle, CircleObstacle) :
+        return (np.hypot(xs - obstacle.x_m, ys - obstacle.y_m) - obstacle.radius_m)
+    if isinstance(obstacle, PolygonObstacle) :
+        return _polygon_distance(obstacle.points_m, xs, ys)
+    raise TypeError(f"unknown obstacle type {type(obstacle).__name__}")
+
+
+def _cell_count(length_m: float, cell_m: float, where: str) -> int :
+    """ Number of cells along one side. The side must be a whole number of cells. """
+    count = round(length_m / cell_m)
+    if count < 1 or abs(count * cell_m - length_m) > _CELL_COUNT_TOLERANCE * length_m :
+        raise ConfigError(f"{where} ({length_m}) must be a whole number of grid.cell_m ({cell_m}) cells")
+    return count
+
+
+def _boundary_distance(xs, ys, width_m: float, height_m: float) -> np.ndarray :
+    """ Distance to the nearest map edge. Negative outside the map. """
+    return np.minimum(np.minimum(xs, width_m - xs), np.minimum(ys, height_m - ys))
+
+
+def _polygon_distance(points, xs, ys) -> np.ndarray :
+    """
+    Signed distance to a polygon (convex or not). The size is the distance to the nearest edge.
+    The sign comes from the even-odd rule: a ray from the point crosses the edges an odd number of times when inside.
+    """
+    nearest = np.full(np.broadcast(xs, ys).shape, np.inf)
+    inside = np.zeros(nearest.shape, dtype=bool)
+    n = len(points)
+    for i in range(n) :
+        ax, ay = points[i]
+        bx, by = points[(i + 1) % n]
+        dx, dy = bx - ax, by - ay
+        length2 = dx * dx + dy * dy
+        if length2 == 0 :
+            t = 0.0   # repeated vertex: the "edge" is a single point
+        else :
+            t = np.clip(((xs - ax) * dx + (ys - ay) * dy) / length2, 0.0, 1.0)
+        nearest = np.minimum(nearest, np.hypot(xs - (ax + t * dx), ys - (ay + t * dy)))
+
+        if ay != by :   # a horizontal edge never crosses a horizontal ray
+            straddles = (ay > ys) != (by > ys)
+            x_cross = ax + (ys - ay) * dx / dy
+            inside ^= straddles & (xs < x_cross)
+    return np.where(inside, -nearest, nearest)

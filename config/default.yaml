@@ -16,20 +16,22 @@ robot:
   width_m: 0.70
   mass_kg: 50.0
 
-# This might change
+# Arm v4 numbers from the arm design package (Dec 10 revision, relayed Dec 29). Not built or tested yet.
+# Distances are horizontal. The axis offset assumes the track footprint is centred on the lid (not measured yet).
 arm:
-  axis_ahead_of_center_m: 0.39
-  reach_min_m: 0.15
-  reach_nominal_m: 0.33
-  reach_max_m: 0.50
-  sweep_radius_m: 0.56
+  axis_ahead_of_center_m: 0.24    # turntable axis, on the centreline
+  reach_min_m: 0.25               # firmware rule IL-3 (geometry allows 0.20)
+  reach_nominal_m: 0.40           # aim point: centre of the stopping-tolerance window
+  reach_max_m: 0.50               # radial travel limit
+  sweep_radius_m: 0.584           # fixed-length rail: the rotating arm sweeps this circle at every reach
 
 # Some safety stuff to make sure we aren't hitting anything
 safety:
   obstacle_margin_m: 0.15
   localization_error_m: 0.0   # PLACEHOLDER
   approach_clearance_m: 0.05
-  approach_tolerance_m: 0.15
+  approach_tolerance_m: 0.08      # stopping error along the approach line the arm tolerates (arm calc: +-0.08 m)
+  approach_move_max_m: 0.25       # longest straight final move from the approach cell to the exact pick pose
   max_unmapped_obstacle_m: 1.0  # ASSUMPTION: anything not on the map fits in a circle this wide
 
 # Max kg limit to grab payload
